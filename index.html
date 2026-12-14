@@ -6,30 +6,129 @@
   <title>Входящие заявки</title>
   <style>
     body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; }
-    textarea { box-sizing: border-box; display: block; width: 100%; margin: .5rem 0; padding: .5rem; font: inherit; }
+    textarea { box-sizing: border-box; display: block; width: 100%; margin: .5rem 0; padding: .5rem; font: inherit; resize: vertical; }
+    textarea[aria-invalid="true"] { border-color: #b00020; }
     button { padding: .4rem .8rem; font: inherit; }
-    pre { white-space: pre-wrap; }
+    .error { margin: 0 0 .5rem; color: #b00020; }
+    #status.warning { padding: .5rem .75rem; border-left: .25rem solid #b36b00; background: #fff4e0; color: #222; }
+    #status.loading::before { content: ""; display: inline-block; width: .8em; height: .8em; margin-right: .5em; border: 2px solid; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
+    #card { margin-top: 1rem; padding: 0 1rem; border: 1px solid #ccc; border-radius: .5rem; overflow-wrap: anywhere; }
+    #card h2 { font-size: 1.1rem; }
+    #draft { white-space: pre-wrap; }
+    .hint { font-size: .9rem; opacity: .75; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { #status.loading::before { animation: none; } }
   </style>
 </head>
 <body>
-  <h1>Входящие заявки</h1>
-  <form>
-    <label for="message">Текст заявки</label>
-    <textarea id="message" rows="4"></textarea>
-    <button type="submit">Разобрать заявку</button>
-  </form>
-  <pre id="result" aria-live="polite"></pre>
+  <main>
+    <h1>Входящие заявки</h1>
+    <form novalidate>
+      <label for="message">Текст заявки</label>
+      <textarea id="message" rows="6" aria-describedby="input-error"></textarea>
+      <p id="input-error" class="error" role="alert" hidden></p>
+      <button type="submit">Разобрать заявку</button>
+    </form>
+    <section aria-live="polite">
+      <p id="status"></p>
+      <article id="card" hidden>
+        <h2>Черновик ответа</h2>
+        <p><strong>Тема:</strong> <span id="topic"></span></p>
+        <p id="draft"></p>
+        <p class="hint">Это черновик: проверьте его перед отправкой клиенту. Автоматически ничего не отправляется.</p>
+      </article>
+    </section>
+  </main>
   <script type="module">
+    const TOPICS = { delivery: "Доставка", pricing: "Стоимость", other: "Другое" };
+    const MANUAL_REVIEW = "Не удалось автоматически разобрать заявку. Требуется ручная обработка";
+    const REQUEST_TIMEOUT_MS = 10_000;
+
     const form = document.querySelector("form");
-    const result = document.querySelector("#result");
+    const message = document.querySelector("#message");
+    const inputError = document.querySelector("#input-error");
+    const statusLine = document.querySelector("#status");
+    const card = document.querySelector("#card");
+    const topic = document.querySelector("#topic");
+    const draft = document.querySelector("#draft");
+
+    // Latest request wins: only the response with the current id may touch the page.
+    let currentId = 0;
+    let controller;
+
+    function setStatus(text, kind = "") {
+      statusLine.textContent = text;
+      statusLine.className = kind;
+    }
+
+    function showInputError(text) {
+      inputError.textContent = text;
+      inputError.hidden = false;
+      message.setAttribute("aria-invalid", "true");
+    }
+
+    // Forgets the previous request and everything it put on the page.
+    function reset() {
+      currentId += 1;
+      controller?.abort();
+      controller = undefined;
+      inputError.textContent = "";
+      inputError.hidden = true;
+      message.setAttribute("aria-invalid", "false");
+      setStatus("");
+      card.hidden = true;
+      topic.textContent = "";
+      draft.textContent = "";
+    }
+
+    function render(httpStatus, data) {
+      if (httpStatus === 400 && data?.status === "invalid_input") {
+        setStatus("");
+        showInputError("Сервер не принял текст заявки. Проверьте его и попробуйте снова.");
+      } else if (
+        httpStatus === 200 && data?.status === "ready" &&
+        typeof data.topic === "string" && Object.hasOwn(TOPICS, data.topic) &&
+        typeof data.draft === "string" && data.draft.trim() !== ""
+      ) {
+        setStatus("");
+        topic.textContent = TOPICS[data.topic];
+        draft.textContent = data.draft;
+        card.hidden = false;
+      } else {
+        setStatus(MANUAL_REVIEW, "warning");
+      }
+    }
+
+    // An edited request no longer matches the draft on screen.
+    message.addEventListener("input", reset);
+
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const reply = await fetch("/api/triage", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: document.querySelector("#message").value }),
-      });
-      result.textContent = JSON.stringify(await reply.json(), null, 2);
+      reset();
+      const text = message.value;
+      if (text.trim() === "") {
+        showInputError("Введите текст заявки.");
+        return;
+      }
+
+      const id = currentId;
+      const request = (controller = new AbortController());
+      const timer = setTimeout(() => request.abort(), REQUEST_TIMEOUT_MS);
+      setStatus("Разбираем заявку…", "loading");
+      try {
+        const response = await fetch("/api/triage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+          signal: request.signal,
+        });
+        const data = await response.json();
+        if (id === currentId) render(response.status, data);
+      } catch {
+        if (id === currentId) setStatus(MANUAL_REVIEW, "warning");
+      } finally {
+        clearTimeout(timer);
+      }
     });
   </script>
 </body>
